@@ -9,7 +9,7 @@
 [CmdletBinding()]
 param (
     [Parameter()][string]$ShortDescription,
-    [Parameter()][string]$CaseNumberField = "caseNumber",
+    [Parameter()][string]$CaseNumberField = "id",
     [Parameter()][ValidateRange(1,1000)][int]$MaxPages = 100
 )
 
@@ -144,6 +144,10 @@ try {
             [pscustomobject]@{
                 CaseNumber  = $caseNumber
                 Matched     = $matchedCases.ContainsKey($caseNumber)
+                Status      = $matchedCases[$caseNumber].status
+                Priority    = $matchedCases[$caseNumber].priority
+                Subject     = $matchedCases[$caseNumber].subject
+                IsEscalated = $matchedCases[$caseNumber].isEscalated
                 CaseDetails = $matchedCases[$caseNumber]
             }
         }
@@ -154,7 +158,7 @@ try {
 
     Write-Host ""
     Write-Host "================ SUPPORT CASE SUMMARY ================" -ForegroundColor Cyan
-    $records | Select-Object CaseNumber, Matched | Format-Table -AutoSize
+    $records | Select-Object CaseNumber, Matched, Status, Priority, IsEscalated, Subject | Format-Table -AutoSize
 
     if (-not $complete) {
         Write-Warning "Page limit reached. Unmatched cases are inconclusive."
