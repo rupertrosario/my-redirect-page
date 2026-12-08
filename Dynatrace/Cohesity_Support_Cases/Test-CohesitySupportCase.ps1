@@ -1,47 +1,167 @@
-# Windows PowerShell 5.1 / PowerShell 7; GET only.
+# =====================================================================
+# Cohesity Support Case Details - Helios
+# READ-ONLY / GET-only
+#
+# Input: SNOW short description containing a support case number
+# Output: Case matching summary and raw JSON (local only)
+# =====================================================================
+
 [CmdletBinding()]
-param([string]$ShortDescription, [string]$CaseNumberField = 'caseNumber', [ValidateRange(1,1000)][int]$MaxPages = 100)
-$ErrorActionPreference = 'Stop'
-if (-not $ShortDescription) { $ShortDescription = Read-Host 'Paste SNOW short description' }
+param (
+    [Parameter()][string]$ShortDescription,
+    [Parameter()][string]$CaseNumberField = "caseNumber",
+    [Parameter()][ValidateRange(1,1000)][int]$MaxPages = 100
+)
+
+$ErrorActionPreference = "Stop"
+
+# -------------------------------------------------------------
+# 1) Extract support case numbers
+# -------------------------------------------------------------
+if (-not $ShortDescription) {
+    $ShortDescription = Read-Host "Enter SNOW short description"
+}
+
 $pattern = '(?i)\b(?:support\s+case|case|sr)\s*(?:number|no\.?|id)?\s*[:#-]?\s*(\d{6,10})\b'
-$numbers = @([regex]::Matches($ShortDescription,$pattern) | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
-if (!$numbers.Count) { throw 'No case number extracted. Check the description format.' }
-Write-Host "Extracted: $($numbers -join ', ')"
-$secret = Read-Host 'Helios API key' -AsSecureString
-$ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
-$headers = @{}
-$out = Join-Path $env:LOCALAPPDATA ('CohesityCaseTest\' + [guid]::NewGuid().ToString())
-$null = New-Item -ItemType Directory -Path $out -Force
-$base = 'https://helios.cohesity.com/irisservices/api/v1/public/mcm/supportCases'
-$found = @{}
-$complete = $false
-try {
-    $headers = @{apiKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr); Accept = 'application/json'}
-    for ($i = 0; $i -lt $MaxPages; $i++) {
-        $uri = "${base}?from=$($i * 100)&maxCount=100"
-        $r = Invoke-WebRequest -Uri $uri -Method Get -Headers $headers -UseBasicParsing -TimeoutSec 60 -MaximumRedirection 0
-        $r.Content | Set-Content -LiteralPath (Join-Path $out "page-$i.json") -Encoding UTF8
-        $data = ConvertFrom-Json -InputObject $r.Content
-        if ($r.Content.TrimStart().StartsWith('[')) { $page = @($data | Where-Object { $null -ne $_ }) }
-        else {
-            $field = @('supportCases','cases','items','data') | Where-Object { $data.PSObject.Properties.Name -contains $_ -and $data.$_ -is [array] } | Select-Object -First 1
-            if (-not $field) { throw "Unknown response schema. Inspect JSON in $out" }
-            $page = @($data.$field)
-        }
-        if ($page.Count -gt 0 -and $page[0].PSObject.Properties.Name -notcontains $CaseNumberField) { throw "Case field '$CaseNumberField' missing. Available fields: $($page[0].PSObject.Properties.Name -join ', '). Inspect $out and rerun with -CaseNumberField." }
-        foreach ($case in $page) {
-            $id = [string]$case.$CaseNumberField
-            if ($numbers -ccontains $id) { $found[$id] = $case }
-        }
-        if ($found.Count -eq $numbers.Count -or $page.Count -lt 100) { $complete = $true; break }
+$caseNumbers = @(
+    [regex]::Matches($ShortDescription, $pattern) |
+        ForEach-Object { $_.Groups[1].Value } |
+        Sort-Object -Unique
+)
+
+if ($caseNumbers.Count -eq 0) {
+    throw "No support case number found. Check the short description format."
+}
+
+# -------------------------------------------------------------
+# 2) Existing AES/master-password API-key flow
+# -------------------------------------------------------------
+$Helper  = "X:\PowerShell\Cohesity_API_Scripts\Common\ApiKeyAesHelper.ps1"
+$KeyFile = "X:\PowerShell\Cohesity_API_Scripts\Common\Secure\cohesity_apikey.enc"
+
+if (-not (Test-Path -LiteralPath $Helper)) {
+    throw "AES helper not found: $Helper"
+}
+
+if (-not (Test-Path -LiteralPath $KeyFile)) {
+    throw "Encrypted Cohesity API key not found: $KeyFile"
+}
+
+. $Helper
+$apiKey = Get-CohesityApiKeyFromAes -EncryptedFile $KeyFile
+
+if ([string]::IsNullOrWhiteSpace([string]$apiKey)) {
+    throw "Empty Cohesity API key returned by AES helper."
+}
+
+$baseUrl = "https://helios.cohesity.com"
+$commonHeaders = @{
+    apiKey = $apiKey
+    accept = "application/json"
+}
+
+# -------------------------------------------------------------
+# 3) GET-only wrapper (retain raw response for validation)
+# -------------------------------------------------------------
+function Invoke-HeliosGetJson {
+    param(
+        [Parameter(Mandatory)][string]$Uri,
+        [Parameter(Mandatory)][hashtable]$Headers,
+        [Parameter(Mandatory)][string]$OutputFile
+    )
+
+    $params = @{
+        Uri = $Uri
+        Headers = $Headers
+        Method = "Get"
+        TimeoutSec = 60
+        MaximumRedirection = 0
     }
-    $result = @($numbers | ForEach-Object { [pscustomobject]@{CaseNumber = $_; Matched = $found.ContainsKey($_); CaseDetails = $found[$_]} })
-    ConvertTo-Json -InputObject $result -Depth 100 | Set-Content -LiteralPath (Join-Path $out 'matches.json') -Encoding UTF8
-    $result | Select-Object CaseNumber, Matched | Format-Table -AutoSize
-    if (!$complete) { Write-Warning 'Page limit reached; unmatched cases are inconclusive.' }
-} finally {
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
-    $headers.Clear()
-    $secret.Dispose()
-    Write-Host "Local output: $out (may contain sensitive case details; do not commit)"
+
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        $params.UseBasicParsing = $true
+    }
+
+    $response = Invoke-WebRequest @params
+    $response.Content | Set-Content -LiteralPath $OutputFile -Encoding UTF8
+    return (ConvertFrom-Json -InputObject $response.Content)
+}
+
+# -------------------------------------------------------------
+# 4) Retrieve support cases and correlate
+# -------------------------------------------------------------
+$outputDir = Join-Path "X:\PowerShell\Data\Cohesity\SupportCases" ([guid]::NewGuid().ToString())
+$null = New-Item -ItemType Directory -Path $outputDir -Force
+
+$matchedCases = @{}
+$pageSize = 100
+$complete = $false
+
+try {
+    for ($i = 0; $i -lt $MaxPages; $i++) {
+        $from = $i * $pageSize
+        $uri = "$baseUrl/irisservices/api/v1/public/mcm/supportCases?from=$from&maxCount=$pageSize"
+        $outputFile = Join-Path $outputDir "page-$i.json"
+        $json = Invoke-HeliosGetJson -Uri $uri -Headers $commonHeaders -OutputFile $outputFile
+
+        if ((Get-Content -LiteralPath $outputFile -Raw).TrimStart().StartsWith("[")) {
+            $cases = @($json | Where-Object { $null -ne $_ })
+        }
+        else {
+            $field = @("supportCases", "cases", "items", "data") |
+                Where-Object { $json.PSObject.Properties[$_] -and $json.$_ -is [array] } |
+                Select-Object -First 1
+
+            if (-not $field) {
+                throw "Unexpected support case response. Inspect $outputFile"
+            }
+
+            $cases = @($json.$field)
+        }
+
+        foreach ($case in $cases) {
+            if (-not $case.PSObject.Properties[$CaseNumberField]) {
+                throw "Case number field '$CaseNumberField' not found. Inspect $outputFile and rerun with -CaseNumberField."
+            }
+
+            $caseNumber = [string]$case.$CaseNumberField
+            if ($caseNumber -cin $caseNumbers) {
+                $matchedCases[$caseNumber] = $case
+            }
+        }
+
+        if ($matchedCases.Count -eq $caseNumbers.Count -or $cases.Count -lt $pageSize) {
+            $complete = $true
+            break
+        }
+    }
+
+    # ---------------------------------------------------------
+    # 5) Summary and local JSON
+    # ---------------------------------------------------------
+    $records = @(
+        foreach ($caseNumber in $caseNumbers) {
+            [pscustomobject]@{
+                CaseNumber  = $caseNumber
+                Matched     = $matchedCases.ContainsKey($caseNumber)
+                CaseDetails = $matchedCases[$caseNumber]
+            }
+        }
+    )
+
+    ConvertTo-Json -InputObject $records -Depth 100 |
+        Set-Content -LiteralPath (Join-Path $outputDir "matches.json") -Encoding UTF8
+
+    Write-Host ""
+    Write-Host "================ SUPPORT CASE SUMMARY ================" -ForegroundColor Cyan
+    $records | Select-Object CaseNumber, Matched | Format-Table -AutoSize
+
+    if (-not $complete) {
+        Write-Warning "Page limit reached. Unmatched cases are inconclusive."
+    }
+}
+finally {
+    $commonHeaders.Clear()
+    $apiKey = $null
+    Write-Host "JSON output: $outputDir (local only; do not commit)" -ForegroundColor Yellow
 }
