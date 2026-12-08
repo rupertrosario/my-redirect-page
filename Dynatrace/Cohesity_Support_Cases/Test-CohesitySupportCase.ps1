@@ -2,39 +2,18 @@
 # Cohesity Support Case Details - Helios
 # READ-ONLY / GET-only
 #
-# Input: SNOW short description containing a support case number
-# Output: Case matching summary and raw JSON (local only)
+# Output: All non-closed support cases and raw JSON (local only)
 # =====================================================================
 
 [CmdletBinding()]
 param (
-    [Parameter()][string]$ShortDescription,
-    [Parameter()][string]$CaseNumberField = "id",
     [Parameter()][ValidateRange(1,1000)][int]$MaxPages = 100
 )
 
 $ErrorActionPreference = "Stop"
 
 # -------------------------------------------------------------
-# 1) Extract support case numbers
-# -------------------------------------------------------------
-if (-not $ShortDescription) {
-    $ShortDescription = Read-Host "Enter SNOW short description"
-}
-
-$pattern = '(?i)\b(?:support\s+case|case|sr)\s*(?:number|no\.?|id)?\s*[:#-]?\s*(\d{6,10})\b'
-$caseNumbers = @(
-    [regex]::Matches($ShortDescription, $pattern) |
-        ForEach-Object { $_.Groups[1].Value } |
-        Sort-Object -Unique
-)
-
-if ($caseNumbers.Count -eq 0) {
-    throw "No support case number found. Check the short description format."
-}
-
-# -------------------------------------------------------------
-# 2) Existing AES/master-password API-key flow
+# 1) Existing AES/master-password API-key flow
 # -------------------------------------------------------------
 $Helper  = "X:\PowerShell\Cohesity_API_Scripts\Common\ApiKeyAesHelper.ps1"
 $KeyFile = "X:\PowerShell\Cohesity_API_Scripts\Common\Secure\cohesity_apikey.enc"
@@ -61,7 +40,7 @@ $commonHeaders = @{
 }
 
 # -------------------------------------------------------------
-# 3) GET-only wrapper (retain raw response for validation)
+# 2) GET-only wrapper (retain raw response for validation)
 # -------------------------------------------------------------
 function Invoke-HeliosGetJson {
     param(
@@ -88,12 +67,12 @@ function Invoke-HeliosGetJson {
 }
 
 # -------------------------------------------------------------
-# 4) Retrieve support cases and correlate
+# 3) Retrieve support cases
 # -------------------------------------------------------------
 $outputDir = Join-Path "X:\PowerShell\Data\Cohesity\SupportCases" ([guid]::NewGuid().ToString())
 $null = New-Item -ItemType Directory -Path $outputDir -Force
 
-$matchedCases = @{}
+$openCases = @{}
 $pageSize = 100
 $complete = $false
 
@@ -123,54 +102,46 @@ try {
             if ($case.status -eq "kClosed") {
                 continue
             }
-            if (-not $case.PSObject.Properties[$CaseNumberField]) {
-                throw "Case number field '$CaseNumberField' not found. Inspect $outputFile and rerun with -CaseNumberField."
+            if ([string]::IsNullOrWhiteSpace([string]$case.id)) {
+                throw "Case id missing. Inspect $outputFile"
             }
-
-            $caseNumber = [string]$case.$CaseNumberField
-            if ($caseNumber -cin $caseNumbers) {
-                $matchedCases[$caseNumber] = $case
-            }
+            $openCases[[string]$case.id] = $case
         }
 
-        if ($matchedCases.Count -eq $caseNumbers.Count -or $cases.Count -lt $pageSize) {
+        if ($cases.Count -lt $pageSize) {
             $complete = $true
             break
         }
     }
 
     # ---------------------------------------------------------
-    # 5) Summary and local JSON
+    # 4) Summary and local JSON
     # ---------------------------------------------------------
     $records = @(
-        foreach ($caseNumber in $caseNumbers) {
-            if (-not $matchedCases.ContainsKey($caseNumber)) {
-                continue
-            }
+        foreach ($case in ($openCases.Values | Sort-Object priority, id)) {
             [pscustomobject]@{
-                CaseNumber  = $caseNumber
-                Matched     = $matchedCases.ContainsKey($caseNumber)
-                Status      = $matchedCases[$caseNumber].status
-                Priority    = $matchedCases[$caseNumber].priority
-                Subject     = $matchedCases[$caseNumber].subject
-                IsEscalated = $matchedCases[$caseNumber].isEscalated
-                CaseDetails = $matchedCases[$caseNumber]
+                CaseNumber  = [string]$case.id
+                Status      = $case.status
+                Priority    = $case.priority
+                Subject     = $case.subject
+                IsEscalated = $case.isEscalated
+                CaseDetails = $case
             }
         }
     )
 
     ConvertTo-Json -InputObject $records -Depth 100 |
-        Set-Content -LiteralPath (Join-Path $outputDir "matches.json") -Encoding UTF8
+        Set-Content -LiteralPath (Join-Path $outputDir "open-cases.json") -Encoding UTF8
 
     Write-Host ""
     Write-Host "================ SUPPORT CASE SUMMARY ================" -ForegroundColor Cyan
     $records | Select-Object CaseNumber, Status, Priority, IsEscalated, Subject | Format-Table -AutoSize -Wrap
     if ($records.Count -eq 0) {
-        Write-Host "No matching non-closed support cases found." -ForegroundColor Yellow
+        Write-Host "No non-closed support cases found." -ForegroundColor Yellow
     }
 
     if (-not $complete) {
-        Write-Warning "Page limit reached. Unmatched cases are inconclusive."
+        Write-Warning "Page limit reached. Case inventory may be incomplete."
     }
 }
 finally {
