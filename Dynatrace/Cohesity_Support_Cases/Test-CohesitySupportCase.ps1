@@ -2,7 +2,7 @@
 # Cohesity Support Case Details - Helios
 # READ-ONLY / GET-only
 #
-# Output: All non-closed support cases and raw JSON (local only)
+# Output: All non-closed support cases in console table format
 # =====================================================================
 
 [CmdletBinding()]
@@ -40,13 +40,12 @@ $commonHeaders = @{
 }
 
 # -------------------------------------------------------------
-# 2) GET-only wrapper (retain raw response for validation)
+# 2) GET-only wrapper
 # -------------------------------------------------------------
 function Invoke-HeliosGetJson {
     param(
         [Parameter(Mandatory)][string]$Uri,
-        [Parameter(Mandatory)][hashtable]$Headers,
-        [Parameter(Mandatory)][string]$OutputFile
+        [Parameter(Mandatory)][hashtable]$Headers
     )
 
     $params = @{
@@ -62,16 +61,12 @@ function Invoke-HeliosGetJson {
     }
 
     $response = Invoke-WebRequest @params
-    $response.Content | Set-Content -LiteralPath $OutputFile -Encoding UTF8
     return (ConvertFrom-Json -InputObject $response.Content)
 }
 
 # -------------------------------------------------------------
 # 3) Retrieve support cases
 # -------------------------------------------------------------
-$outputDir = Join-Path "X:\PowerShell\Data\Cohesity\SupportCases" ([guid]::NewGuid().ToString())
-$null = New-Item -ItemType Directory -Path $outputDir -Force
-
 $openCases = @{}
 $pageSize = 100
 $complete = $false
@@ -80,30 +75,20 @@ try {
     for ($i = 0; $i -lt $MaxPages; $i++) {
         $from = $i * $pageSize
         $uri = "$baseUrl/irisservices/api/v1/public/mcm/supportCases?from=$from&maxCount=$pageSize"
-        $outputFile = Join-Path $outputDir "page-$i.json"
-        $json = Invoke-HeliosGetJson -Uri $uri -Headers $commonHeaders -OutputFile $outputFile
+        $json = Invoke-HeliosGetJson -Uri $uri -Headers $commonHeaders
 
-        if ((Get-Content -LiteralPath $outputFile -Raw).TrimStart().StartsWith("[")) {
-            $cases = @($json | Where-Object { $null -ne $_ })
+        if (-not $json -or -not $json.PSObject.Properties["cases"] -or $json.cases -isnot [array]) {
+            throw "Unexpected support case response."
         }
-        else {
-            $field = @("supportCases", "cases", "items", "data") |
-                Where-Object { $json.PSObject.Properties[$_] -and $json.$_ -is [array] } |
-                Select-Object -First 1
 
-            if (-not $field) {
-                throw "Unexpected support case response. Inspect $outputFile"
-            }
-
-            $cases = @($json.$field)
-        }
+        $cases = @($json.cases)
 
         foreach ($case in $cases) {
             if ($case.status -eq "kClosed") {
                 continue
             }
             if ([string]::IsNullOrWhiteSpace([string]$case.id)) {
-                throw "Case id missing. Inspect $outputFile"
+                throw "Case id missing in API response."
             }
             $openCases[[string]$case.id] = $case
         }
@@ -115,7 +100,7 @@ try {
     }
 
     # ---------------------------------------------------------
-    # 4) Summary and local JSON
+    # 4) Summary
     # ---------------------------------------------------------
     $records = @(
         foreach ($case in ($openCases.Values | Sort-Object priority, id)) {
@@ -125,13 +110,9 @@ try {
                 Priority    = $case.priority
                 Subject     = $case.subject
                 IsEscalated = $case.isEscalated
-                CaseDetails = $case
             }
         }
     )
-
-    ConvertTo-Json -InputObject $records -Depth 100 |
-        Set-Content -LiteralPath (Join-Path $outputDir "open-cases.json") -Encoding UTF8
 
     Write-Host ""
     Write-Host "================ SUPPORT CASE SUMMARY ================" -ForegroundColor Cyan
@@ -147,5 +128,4 @@ try {
 finally {
     $commonHeaders.Clear()
     $apiKey = $null
-    Write-Host "JSON output: $outputDir (local only; do not commit)" -ForegroundColor Yellow
 }
