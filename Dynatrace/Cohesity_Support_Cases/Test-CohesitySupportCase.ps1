@@ -120,6 +120,9 @@ try {
         }
 
         foreach ($case in $cases) {
+            if ($case.status -eq "kClosed") {
+                continue
+            }
             if (-not $case.PSObject.Properties[$CaseNumberField]) {
                 throw "Case number field '$CaseNumberField' not found. Inspect $outputFile and rerun with -CaseNumberField."
             }
@@ -141,6 +144,9 @@ try {
     # ---------------------------------------------------------
     $records = @(
         foreach ($caseNumber in $caseNumbers) {
+            if (-not $matchedCases.ContainsKey($caseNumber)) {
+                continue
+            }
             [pscustomobject]@{
                 CaseNumber  = $caseNumber
                 Matched     = $matchedCases.ContainsKey($caseNumber)
@@ -158,7 +164,10 @@ try {
 
     Write-Host ""
     Write-Host "================ SUPPORT CASE SUMMARY ================" -ForegroundColor Cyan
-    $records | Select-Object CaseNumber, Matched, Status, Priority, IsEscalated, Subject | Format-Table -AutoSize
+    $records | Select-Object CaseNumber, Status, Priority, IsEscalated, Subject | Format-Table -AutoSize -Wrap
+    if ($records.Count -eq 0) {
+        Write-Host "No matching non-closed support cases found." -ForegroundColor Yellow
+    }
 
     if (-not $complete) {
         Write-Warning "Page limit reached. Unmatched cases are inconclusive."
