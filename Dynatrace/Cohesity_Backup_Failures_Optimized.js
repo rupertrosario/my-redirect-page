@@ -653,28 +653,20 @@ export default async function () {
 
   function appendManualCheckWarning(lines) {
     if (!clusterWarnings.length) return;
-
-    lines.push("WARNING - MANUAL CHECK REQUIRED");
-    lines.push("The following Cohesity cluster(s) could not be reached or fully queried. Backup failure results may be incomplete:");
-    for (let i = 0; i < clusterWarnings.length; i++) {
-      lines.push("- " + clusterWarnings[i].Cluster + " - manually check this cluster for backup failures.");
+    lines.push("MANUAL CHECK REQUIRE");
+    for (const warning of clusterWarnings) {
+      lines.push("- " + warning.Cluster);
     }
     lines.push("");
   }
 
   function toWarning() {
     if (!clusterWarnings.length) return "";
-
-    const lines = [
-      "> ⚠️ **MANUAL CHECK REQUIRED**",
-      "> The following Cohesity cluster(s) could not be reached or fully queried. Backup failure results may be incomplete."
-    ];
-
-    for (let i = 0; i < clusterWarnings.length; i++) {
-      const clusterName = String(clusterWarnings[i].Cluster || "Unknown cluster").replace(/\|/g, " ");
-      lines.push("> - **" + clusterName + "** — manually check this cluster for backup failures.");
+    const lines = ["> ⚠️ **MANUAL CHECK REQUIRE**"];
+    for (const warning of clusterWarnings) {
+      const clusterName = String(warning.Cluster || "Unknown cluster").replace(/\|/g, " ");
+      lines.push("> - **" + clusterName + "**");
     }
-
     return lines.join("\n");
   }
 
