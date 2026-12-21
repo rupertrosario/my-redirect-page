@@ -12,7 +12,9 @@
 //   incidentText_create: "<plain text, NO FailedMessage>",
 //   incidentText_update: "<plain text, WITH FailedMessage>",
 //   Table: "<markdown string including intro + table (NO Environment col, FULL Message)>",
-//   Email: "<Table>"
+//   Email: "<Table>",
+//   markdownTable: "<Table>",
+//   markdownEmail: "<Table>"
 // }
 
 import { credentialVaultClient } from "@dynatrace-sdk/client-classic-environment-v2";
@@ -756,6 +758,8 @@ export default async function () {
     incidentText_create: toIncidentTextCreate(failures),
     incidentText_update: toIncidentTextUpdate(failures),
     Table: Table,
-    Email: Table
+    Email: Table,
+    markdownTable: Table,
+    markdownEmail: Table
   };
 }
