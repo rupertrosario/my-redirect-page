@@ -76,7 +76,7 @@ export default async function () {
     clusterWarningKeys.add(name);
     clusterWarnings.push({
       Cluster: name,
-      Message: "Cluster could not be reached or fully queried during this workflow run. Manually check this cluster for backup failures.",
+      Message: "Cluster was not fully queried during this workflow run; outage is not confirmed. Manually check backup failures.",
       Detail: detail ? String(detail).replace(/[\r\n]+/g, " ").trim() : ""
     });
   }
@@ -89,33 +89,88 @@ export default async function () {
     console.log("Remaining queries skipped: " + state.name + ": " + detail);
   }
 
-  async function getJson(url, headers, state) {
-    if (state && state.blocked) throw new Error("Cluster circuit open");
+  const RETRY_DELAY_MS = 2000;
+  const TRANSIENT_HTTP = new Set([502, 503, 504]);
+
+  function requestError(message, kind, retryAfterMs) {
+    const error = new Error(message);
+    error.kind = kind;
+    error.retryAfterMs = retryAfterMs || 0;
+    return error;
+  }
+
+  function retryAfterMs(response) {
+    const value = response.headers && response.headers.get("Retry-After");
+    if (!value) return 0;
+    if (/^\d+$/.test(value.trim())) return Number(value.trim()) * 1000;
+    const when = Date.parse(value);
+    return Number.isFinite(when) ? Math.max(0, when - Date.now()) : 0;
+  }
+
+  async function getJsonOnce(url, headers) {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error("Collection budget exhausted");
+    if (remaining <= 0) throw requestError("Collection budget exhausted", "budget");
+    const requestLimit = Math.min(REQUEST_TIMEOUT_MS, MAX_REQUEST_MS);
+    const timeout = Math.min(requestLimit, remaining);
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), Math.min(REQUEST_TIMEOUT_MS, MAX_REQUEST_MS, remaining));
+    const timeoutId = setTimeout(() => controller.abort(), timeout);
+    const timeoutKind = remaining < requestLimit ? "budget" : "connectivity";
     try {
       let resp;
       try {
         resp = await fetch(url, { method: "GET", headers, signal: controller.signal });
       } catch (e) {
-        if (state) blockCluster(state, "GET transport/timeout failure: " + reason(e));
-        throw e;
+        throw requestError("GET transport/timeout failure: " + reason(e),
+          controller.signal.aborted ? timeoutKind : "connectivity");
       }
       if (!resp.ok) {
-        if (state && [502, 503, 504].includes(resp.status)) blockCluster(state, "GET HTTP " + resp.status);
+        const delay = retryAfterMs(resp);
+        const kind = resp.status === 429 ? "rate-limit" :
+          (TRANSIENT_HTTP.has(resp.status) ? "connectivity" : "http");
         if (resp.body && typeof resp.body.cancel === "function") {
           try { await resp.body.cancel(); } catch (_) {}
         }
-        throw new Error("GET " + url + " -> HTTP " + resp.status);
+        throw requestError("GET " + url + " -> HTTP " + resp.status, kind, delay);
       }
       try { return await resp.json(); }
       catch (e) {
-        if (state && controller.signal.aborted) blockCluster(state, "GET response timeout");
+        if (controller.signal.aborted) throw requestError("GET response timeout", timeoutKind);
         throw e;
       }
     } finally { clearTimeout(timeoutId); }
+  }
+
+  async function getJson(url, headers, state) {
+    if (state && state.blocked) throw new Error("Remaining cluster queries suspended");
+    let firstError;
+    try {
+      return await getJsonOnce(url, headers);
+    } catch (e) {
+      firstError = e;
+      if (e.kind !== "connectivity" && e.kind !== "rate-limit") throw e;
+    }
+    // Retry only on transient errors. Healthy requests incur no extra API calls.
+    const delay = Math.max(RETRY_DELAY_MS, firstError.retryAfterMs || 0);
+    if (deadline - Date.now() <= delay) {
+      if (state) blockCluster(state, "Remaining queries skipped: " +
+        (firstError.kind === "rate-limit" ? "Helios rate limited; Retry-After exceeds remaining budget" :
+          "Insufficient time for connectivity retry") + ". Cluster availability not established.");
+      throw requestError("Retry skipped: workflow time budget", "budget");
+    }
+    console.log("Transient GET failure; retrying once in " + delay + " ms: " + reason(firstError));
+    await new Promise(resolve => setTimeout(resolve, delay));
+    try {
+      return await getJsonOnce(url, headers);
+    } catch (secondError) {
+      if (state && firstError.kind === "connectivity" && secondError.kind === "connectivity") {
+        blockCluster(state, "Two connectivity attempts failed: " + reason(secondError) +
+          ". Remaining queries suspended for this execution; cluster outage not confirmed.");
+      } else if (state && secondError.kind === "rate-limit") {
+        // Do not hammer Helios or label a rate-limited cluster unavailable.
+        blockCluster(state, "Helios rate limited after retry; remaining queries suspended. Cluster outage not confirmed.");
+      }
+      throw secondError;
+    }
   }
 
   // Time in US Eastern (ET) WITHOUT appending EST/EDT in the value
@@ -543,7 +598,7 @@ export default async function () {
       pgData = await getJson(baseUrl + "/v2/data-protect/protection-groups?" + pgQuery, headers, state);
       if (!Array.isArray(pgData.protectionGroups)) throw new Error("Unexpected PG response");
     } catch (e) {
-      if (!state.blocked) blockCluster(state, reason(e));
+      if (!state.blocked) addClusterWarning(clusterName, "PG inventory could not be obtained: " + reason(e) + ". Availability not established.");
       return allRows;
     }
     const pgs = pgData.protectionGroups;
