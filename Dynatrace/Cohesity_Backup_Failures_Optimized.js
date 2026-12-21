@@ -342,7 +342,10 @@ export default async function () {
     }
 
     const runs = runData.runs || [];
-    if (!runs.length) return [];
+    if (!runs.length) {
+      state.emptyRunPgs++;
+      return [];
+    }
 
     const records = [];
     for (let i = 0; i < runs.length; i++) {
@@ -582,9 +585,27 @@ export default async function () {
   function clusterLabel(c) {
     return c.name || c.clusterName || c.displayName || ("Unknown-" + c.clusterId);
   }
+  // A successful, structurally empty inventory can omit protectionGroups.
+  // An empty response is not interchangeable with an arbitrary error envelope.
+  function getInventoryGroups(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error("Unexpected PG response: non-object payload");
+    }
+    const keys = Object.keys(data);
+    const hasError = keys.some(k => /^(error|errors|errorCode|errorMessage|message)$/i.test(k) && data[k] != null && data[k] !== "");
+    if (hasError) throw new Error("Unexpected PG response: error envelope");
+    if (Array.isArray(data.protectionGroups)) return data.protectionGroups;
+    // Keep the original empty-inventory behavior for {} and null/omitted arrays,
+    // but only for known empty shapes with no continuation token or unknown fields.
+    const emptyShape = keys.every(k => k === "protectionGroups" || k === "paginationCookie") &&
+      data.protectionGroups == null && !data.paginationCookie;
+    if (emptyShape) return [];
+    throw new Error("Unexpected PG response: keys=" + keys.slice(0, 20).join(", "));
+  }
+
   async function collectClusterFailures(cluster) {
     const clusterName = clusterLabel(cluster);
-    const state = { name: clusterName, blocked: false, reason: "" };
+    const state = { name: clusterName, blocked: false, reason: "", emptyRunPgs: 0 };
     const allRows = [];
     if (cluster.clusterId == null || Date.now() >= deadline) {
       addClusterWarning(clusterName, "Missing cluster ID or collection budget exhausted; cluster not checked.");
@@ -592,16 +613,23 @@ export default async function () {
     }
     const headers = { accept: "application/json", apiKey, accessClusterId: String(cluster.clusterId) };
     const pgQuery = buildQuery({ isDeleted: false, isPaused: false, isActive: true });
-    let pgData;
+    let pgData, pgs;
     // The scoped PG list is the availability check.
     try {
       pgData = await getJson(baseUrl + "/v2/data-protect/protection-groups?" + pgQuery, headers, state);
-      if (!Array.isArray(pgData.protectionGroups)) throw new Error("Unexpected PG response");
+      pgs = getInventoryGroups(pgData);
     } catch (e) {
       if (!state.blocked) addClusterWarning(clusterName, "PG inventory could not be obtained: " + reason(e) + ". Availability not established.");
       return allRows;
     }
-    const pgs = pgData.protectionGroups;
+    const hasMorePgPages = !!pgData.paginationCookie;
+    if (hasMorePgPages) {
+      addClusterWarning(clusterName, "PG inventory has a continuation token; complete inventory was not checked.");
+    }
+    if (!pgs.length) {
+      if (!hasMorePgPages) console.log("No active, unpaused Protection Groups returned: " + clusterName);
+      return allRows;
+    }
     console.log("Checking " + clusterName + ": " + pgs.length + " Protection Groups");
     for (const pg of pgs) {
       if (state.blocked || Date.now() >= deadline) {
@@ -614,6 +642,11 @@ export default async function () {
       } catch (e) {
         addClusterWarning(clusterName, "PG " + pg.name + ": " + reason(e));
       }
+    }
+    // A cluster-level no-runs result requires every eligible PG to return zero runs.
+    // A single empty or failed PG cannot classify the cluster as having no backups.
+    if (!hasMorePgPages && !state.blocked && state.emptyRunPgs === pgs.length) {
+      console.log("No backup runs returned across all " + pgs.length + " Protection Groups: " + clusterName);
     }
     return allRows;
   }
