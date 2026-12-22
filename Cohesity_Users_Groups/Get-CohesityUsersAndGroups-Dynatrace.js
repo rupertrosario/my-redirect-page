@@ -103,6 +103,7 @@ export default async function () {
     const name = String(value || "").trim();
     const key = name.toUpperCase();
     if (isHelios && heliosRoleNames.has(key)) return heliosRoleNames.get(key);
+    if (key === "COHESITY_SMB") return "SMB Security";
     if (!/^COHESITY_/i.test(name)) return name;
     return name.replace(/^COHESITY_/i, "")
       .split("_").filter(Boolean)
@@ -112,13 +113,14 @@ export default async function () {
   }
 
   // Normalize, deduplicate and sort role labels before consolidating records.
+  // Display N/A if no roles are returned; N/A is not an assigned role.
   const getRoles = (roles, isHelios = false) =>
     [...new Set(toArray(roles)
       .map(r => typeof r === "string" ? r : r?.name || r?.roleName || "")
       .map(r => formatRoleName(r, isHelios))
       .filter(Boolean))]
       .sort((a, b) => a.localeCompare(b))
-      .join(", ");
+      .join(", ") || "N/A";
 
   // Single GET request per endpoint, with a 30-second timeout; no retry loop.
   // Aborted requests, HTTP failures, invalid JSON and transport exceptions
@@ -401,7 +403,8 @@ export default async function () {
   const uniqueRoles = [...new Set(
     all.flatMap(x => (x.roles || "").split(","))
       .map(x => x.trim())
-      .filter(Boolean)
+      // Exclude the display-only placeholder from the number of distinct roles.
+      .filter(x => x && x.toUpperCase() !== "N/A")
   )];
 
   const uniqueRoleCount = uniqueRoles.length;

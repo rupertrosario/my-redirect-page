@@ -38,10 +38,11 @@ function Get-RoleText {
         'COHESITY_MCM_SUPER_ADMIN' = 'Super Admin'
     }
 
-    if ($null -eq $Roles) { return "" }
+    # N/A is a report placeholder, not an assigned role.
+    if ($null -eq $Roles) { return "N/A" }
 
     $roleArray = Convert-ToArray $Roles
-    if (-not $roleArray -or $roleArray.Count -eq 0) { return "" }
+    if (-not $roleArray -or $roleArray.Count -eq 0) { return "N/A" }
 
     $names = foreach ($r in $roleArray) {
         if ($null -eq $r) { continue }
@@ -51,12 +52,15 @@ function Get-RoleText {
         else { [string]$r }
     }
 
-    (($names |
+    $roleText = (($names |
         Where-Object { $_ -and $_.Trim() -ne "" } |
         ForEach-Object {
             $roleName = $_.Trim()
             if ($Helios -and $heliosRoleNames.ContainsKey($roleName)) {
                 $roleName = $heliosRoleNames[$roleName]
+            }
+            elseif ($roleName -ieq 'COHESITY_SMB') {
+                $roleName = 'SMB Security'
             }
             elseif ($roleName -match '^COHESITY_') {
                 $roleName = $roleName -replace '^COHESITY_', ''
@@ -70,6 +74,9 @@ function Get-RoleText {
         } |
         Where-Object { $_ -ne "" } |
         Sort-Object -Unique) -join ", ")
+
+    if ([string]::IsNullOrWhiteSpace($roleText)) { return "N/A" }
+    return $roleText
 }
 
 function Invoke-HeliosGet {
@@ -312,7 +319,7 @@ $uniqueRoles = $allResults |
     Where-Object { $_.Roles -and $_.Roles.Trim() -ne "" } |
     ForEach-Object { $_.Roles -split "," } |
     ForEach-Object { $_.Trim() } |
-    Where-Object { $_ -ne "" } |
+    Where-Object { $_ -ne "" -and $_ -ine "N/A" } |
     Sort-Object -Unique
 
 $uniqueRoleCount = $uniqueRoles.Count
