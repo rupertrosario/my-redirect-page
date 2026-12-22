@@ -43,7 +43,18 @@ function Get-RoleText {
 
     (($names |
         Where-Object { $_ -and $_.Trim() -ne "" } |
-        ForEach-Object { $_.Trim() -replace '^cohesity_', '' } |
+        ForEach-Object {
+            $roleName = $_.Trim()
+            if ($roleName -match '^COHESITY_') {
+                $roleName = $roleName -replace '^COHESITY_', ''
+                $words = $roleName -split '_' | Where-Object { $_ -ne '' }
+                $roleName = ($words | ForEach-Object {
+                    if ($_ -ieq 'SMB') { 'SMB' }
+                    else { [Globalization.CultureInfo]::InvariantCulture.TextInfo.ToTitleCase($_.ToLowerInvariant()) }
+                }) -join ' '
+            }
+            $roleName
+        } |
         Where-Object { $_ -ne "" } |
         Sort-Object -Unique) -join ", ")
 }
