@@ -26,7 +26,17 @@ function Convert-ToArray {
 }
 
 function Get-RoleText {
-    param($Roles)
+    param($Roles, [switch]$Helios)
+
+    # Explicit UI role names for Helios principals only.
+    $heliosRoleNames = @{
+        'COHESITY_VIEWER'          = 'Viewer'
+        'COHESITY_ADMIN'           = 'Admin'
+        'OPERATOR_BACKUP_TEAM'    = 'Operator-Backup Team'
+        'COHESITY_USER'            = 'Operator'
+        'ORACLE_DBA'               = 'Oracle-DBA'
+        'COHESITY_MCM_SUPER_ADMIN' = 'Super Admin'
+    }
 
     if ($null -eq $Roles) { return "" }
 
@@ -45,7 +55,10 @@ function Get-RoleText {
         Where-Object { $_ -and $_.Trim() -ne "" } |
         ForEach-Object {
             $roleName = $_.Trim()
-            if ($roleName -match '^COHESITY_') {
+            if ($Helios -and $heliosRoleNames.ContainsKey($roleName)) {
+                $roleName = $heliosRoleNames[$roleName]
+            }
+            elseif ($roleName -match '^COHESITY_') {
                 $roleName = $roleName -replace '^COHESITY_', ''
                 $words = $roleName -split '_' | Where-Object { $_ -ne '' }
                 $roleName = ($words | ForEach-Object {
@@ -238,7 +251,7 @@ foreach ($p in $heliosItems) {
         elseif ($p.domainName){ [string]$p.domainName }
         else                  { "" }
 
-    $roles = Get-RoleText -Roles $p.roles
+    $roles = Get-RoleText -Roles $p.roles -Helios
 
     if ($name -and $name.Trim() -ne "") {
         $heliosPrincipals += [PSCustomObject]@{
