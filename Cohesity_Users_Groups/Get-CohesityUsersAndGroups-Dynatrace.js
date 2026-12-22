@@ -81,10 +81,47 @@ export default async function () {
       .sort((a, b) => a.localeCompare(b))
       .join(", ");
 
-  async function getJson(url, hdrs) {
-    const r = await fetch(url, { method: "GET", headers: hdrs });
-    if (!r.ok) return null;
-    return r.json();
+  const requestTimeoutMs = 30000;
+
+  async function requestJson(url, hdrs) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
+    try {
+      const r = await fetch(url, { method: "GET", headers: hdrs, signal: controller.signal });
+      if (!r.ok) return { ok: false, reason: "HTTP " + r.status };
+      try {
+        const data = await r.json();
+        return { ok: true, data };
+      } catch {
+        return { ok: false, reason: controller.signal.aborted ? "Timeout (30s)" : "Invalid JSON response" };
+      }
+    } catch {
+      return { ok: false, reason: controller.signal.aborted ? "Timeout (30s)" : "Request failed" };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function principalName(item, kind) {
+    if (!item || typeof item !== "object") return "";
+    const name = kind === "users"
+      ? item.username || item.name || item.userName
+      : item.name || item.groupName;
+    return typeof name === "string" ? name.trim() : "";
+  }
+
+  async function getInventory(url, hdrs, kind) {
+    const result = await requestJson(url, hdrs);
+    if (!result.ok) return result;
+    const raw = result.data;
+    const items = Array.isArray(raw) ? raw :
+      Array.isArray(raw?.[kind]) ? raw[kind] :
+      Array.isArray(raw?.data) ? raw.data :
+      principalName(raw, kind) ? [raw] : null;
+    if (!items || items.some(item => !principalName(item, kind))) {
+      return { ok: false, reason: "Unexpected " + kind + " response" };
+    }
+    return { ok: true, items };
   }
 
   function mdTable(cols, rows) {
@@ -103,8 +140,9 @@ export default async function () {
   async function getHeliosPrincipalsReport() {
     const heading = "### Helios Principals\n\n";
     try {
-      const raw = await getJson(`${baseUrl}/irisservices/api/v1/public/mcm/users`, headers);
-      if (raw === null || raw === undefined) {
+      const result = await requestJson(`${baseUrl}/irisservices/api/v1/public/mcm/users`, headers);
+      const raw = result.data;
+      if (!result.ok || raw === null || raw === undefined) {
         return heading + "**MANUAL CHECK REQUIRED:** Helios principals could not be retrieved.\n\n";
       }
 
@@ -150,11 +188,17 @@ export default async function () {
   // ------------------------------
   // GET CLUSTERS
   // ------------------------------
-  const cluData = await getJson(`${baseUrl}/v2/mcm/cluster-mgmt/info`, headers);
-  const clusters = toArray(cluData?.cohesityClusters || cluData?.data || cluData);
+  const discovery = await requestJson(`${baseUrl}/v2/mcm/cluster-mgmt/info`, headers);
+  const cluData = discovery.data;
+  const clusters = Array.isArray(cluData) ? cluData :
+    Array.isArray(cluData?.cohesityClusters) ? cluData.cohesityClusters :
+    Array.isArray(cluData?.data) ? cluData.data :
+    (cluData?.clusterId || cluData?.id) ? [cluData] : null;
 
-  if (clusters.length === 0) {
-    const md = `## Cohesity Access Review (${today})\n\n---\n\nNo clusters returned from Helios.\n\n` + await getHeliosPrincipalsReport();
+  if (!discovery.ok || !clusters || clusters.length === 0) {
+    const reason = !discovery.ok ? discovery.reason :
+      !clusters ? "Unexpected cluster inventory response" : "No clusters returned from Helios";
+    const md = `## Cohesity Access Review (${today})\n\n---\n\n**MANUAL CHECK REQUIRED:** Cluster inventory: ${reason}.\n\n` + await getHeliosPrincipalsReport();
     return {
       authMode,
       markdownTable: md,
@@ -164,40 +208,52 @@ export default async function () {
 
   let all = [];
   let failed = [];
+  const reviewedClusterIds = new Set();
+  const seenClusterIds = new Set();
 
   // ------------------------------
   // FETCH USERS + GROUPS
   // ------------------------------
   for (const c of clusters) {
-    const clusterName = c.clusterName || c.name || "Unknown";
-    const clusterId = c.clusterId || c.id;
+    const clusterName = c?.clusterName || c?.name || "Unknown";
+    const clusterId = c?.clusterId ?? c?.id;
 
-    if (!clusterId) {
+    if (clusterId === null || clusterId === undefined || String(clusterId).trim() === "") {
       failed.push({
         Cluster: clusterName,
-        Reason: "Missing ClusterId"
+        Reason: "Skipped: Missing ClusterId"
       });
       continue;
     }
 
+    const clusterKey = String(clusterId);
+    if (seenClusterIds.has(clusterKey)) continue;
+    seenClusterIds.add(clusterKey);
     const h = {
       ...headers,
-      accessClusterId: clusterId
+      accessClusterId: clusterKey
     };
 
-    const users = await getJson(`${baseUrl}/irisservices/api/v1/public/users`, h);
-    const groups = await getJson(`${baseUrl}/irisservices/api/v1/public/groups`, h);
+    const users = await getInventory(`${baseUrl}/irisservices/api/v1/public/users`, h, "users");
+    const groups = await getInventory(`${baseUrl}/irisservices/api/v1/public/groups`, h, "groups");
 
-    if (!users && !groups) {
+    // Both endpoints must return recognized, valid inventories, including empty arrays.
+    if (!users.ok || !groups.ok) {
+      const status = !users.ok && !groups.ok ? "Failed" : "Incomplete";
+      const reasons = [];
+      if (!users.ok) reasons.push("Users API: " + users.reason);
+      if (!groups.ok) reasons.push("Groups API: " + groups.reason);
       failed.push({
         Cluster: clusterName,
-        Reason: "No data"
+        Reason: status + ": " + reasons.join("; ")
       });
+      // Do not include partial inventories in the reviewed counts or principal tables.
       continue;
     }
+    reviewedClusterIds.add(clusterKey);
 
-    for (const u of toArray(users)) {
-      const name = u.username || u.name || u.userName || "";
+    for (const u of users.items) {
+      const name = principalName(u, "users");
       if (!name) continue;
 
       all.push({
@@ -209,8 +265,8 @@ export default async function () {
       });
     }
 
-    for (const g of toArray(groups)) {
-      const name = g.name || g.groupName || "";
+    for (const g of groups.items) {
+      const name = principalName(g, "groups");
       if (!name) continue;
 
       all.push({
@@ -265,7 +321,7 @@ export default async function () {
   // ------------------------------
   // SUMMARY
   // ------------------------------
-  const successfulClusters = [...new Set(all.map(x => x.cluster))].length;
+  const successfulClusters = reviewedClusterIds.size;
   const failedClusterCount = failed.length;
 
   const clusterWiseUserCount = all.filter(x => x.type === "User").length;
@@ -317,6 +373,12 @@ export default async function () {
     }]
   ) + "\n\n";
 
+  if (failed.length > 0) {
+    md += `---\n\n`;
+    md += `### Failed Or Skipped Clusters\n\n`;
+    md += mdTable(["Cluster", "Reason"], failed) + "\n\n";
+  }
+
   md += `**Review Statement:**\n\n${reviewStatement}\n\n`;
 
   if (uniqueRoles.length > 0) {
@@ -339,11 +401,7 @@ export default async function () {
   md += `---\n\n`;
   md += await getHeliosPrincipalsReport();
 
-  if (failed.length > 0) {
-    md += `---\n\n`;
-    md += `### Failed Or Skipped Clusters\n\n`;
-    md += mdTable(["Cluster", "Reason"], failed) + "\n\n";
-  }
+
 
   return {
     authMode,
