@@ -1,3 +1,35 @@
+/**
+ * COHESITY ACCESS REVIEW - Dynatrace JavaScript Workflow
+ *
+ * Purpose: collect assigned users, groups and roles from Cohesity clusters
+ * registered in Helios and list Helios-level principals independently.
+ * Output: dated Markdown access-review report for the downstream workflow.
+ *
+ * READ-ONLY CONTROL: STRICTLY GET-ONLY for all Cohesity/Helios REST requests.
+ * The requestJson helper hardcodes HTTP GET. No POST, PUT, PATCH or DELETE
+ * requests are implemented; no users, groups, roles, permissions, policies
+ * or cluster configurations are created, modified or deleted by this script.
+ *
+ * API inventory (all via https://helios.cohesity.com):
+ *   GET /v2/mcm/cluster-mgmt/info                - discover registered clusters
+ *   GET /irisservices/api/v1/public/users      - cluster users
+ *   GET /irisservices/api/v1/public/groups     - cluster groups
+ *   GET /irisservices/api/v1/public/mcm/users  - Helios principals
+ *
+ * Authentication: read the API key from Dynatrace Credential Vault by name,
+ * falling back to the configured vault ID. No plaintext key fallback or key
+ * logging. Use a suitably restricted API key and authorized workflow access.
+ *
+ * Coverage: a cluster is fully reviewed only when BOTH inventory calls
+ * succeed and return recognized principal records (empty arrays are valid).
+ * Failed, incomplete or skipped clusters appear in the exception table.
+ * Their partial records are excluded from the reviewed totals and tables.
+ * Helios principal records are never included in the cluster-level totals.
+ *
+ * Scope: reports assignments returned by these APIs, not expanded AD group
+ * membership, effective permissions or independent approval of access.
+ * This script does not send mail or modify tickets itself; it returns Markdown.
+ */
 import { credentialVaultClient } from "@dynatrace-sdk/client-classic-environment-v2";
 
 export default async function () {
@@ -6,6 +38,7 @@ export default async function () {
   // ------------------------------
   // AUTH
   // ------------------------------
+  // Resolve the existing vault entry and retrieve its secret at runtime.
   const vaultName = "Cohesity_API_Key";
   const vaultId = "credentials_vault-312312";
 
@@ -34,6 +67,7 @@ export default async function () {
     }
   }
 
+  // Fail closed if authentication cannot be established; do not query Helios.
   if (!apiKey) throw new Error("No API key available.");
 
   const headers = {
@@ -46,6 +80,7 @@ export default async function () {
   // ------------------------------
   const toArray = (x) => (!x ? [] : Array.isArray(x) ? x : [x]);
 
+  // Escape table separators in report values to preserve Markdown columns.
   const safe = (v) => {
     if (v === null || v === undefined) return "";
     return String(v).replace(/\|/g, " ");
@@ -61,6 +96,9 @@ export default async function () {
     ["COHESITY_MCM_SUPER_ADMIN", "Super Admin"]
   ]);
 
+  // UI display normalization only: no role definitions or assignments are changed.
+  // Helios has explicit aliases (e.g. COHESITY_USER = Operator); cluster roles
+  // keep their separate naming rules and non-prefixed custom roles are preserved.
   function formatRoleName(value, isHelios = false) {
     const name = String(value || "").trim();
     const key = name.toUpperCase();
@@ -73,6 +111,7 @@ export default async function () {
       .join(" ");
   }
 
+  // Normalize, deduplicate and sort role labels before consolidating records.
   const getRoles = (roles, isHelios = false) =>
     [...new Set(toArray(roles)
       .map(r => typeof r === "string" ? r : r?.name || r?.roleName || "")
@@ -81,8 +120,13 @@ export default async function () {
       .sort((a, b) => a.localeCompare(b))
       .join(", ");
 
+  // Single GET request per endpoint, with a 30-second timeout; no retry loop.
+  // Aborted requests, HTTP failures, invalid JSON and transport exceptions
+  // are returned as reasons, not interpreted as proof that a cluster is offline.
   const requestTimeoutMs = 30000;
 
+  // All Cohesity HTTP requests go through this read-only helper; callers
+  // cannot supply or override the HTTP method.
   async function requestJson(url, hdrs) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
@@ -102,6 +146,7 @@ export default async function () {
     }
   }
 
+  // Validate the principal identity using the supported user/group name fields.
   function principalName(item, kind) {
     if (!item || typeof item !== "object") return "";
     const name = kind === "users"
@@ -110,6 +155,10 @@ export default async function () {
     return typeof name === "string" ? name.trim() : "";
   }
 
+  // Accept known list shapes and named single records. A recognized empty
+  // list is valid; unexpected payloads or unnamed records fail validation.
+  // Scope is the records returned by each endpoint; no additional pagination
+  // or directory membership expansion is performed here.
   async function getInventory(url, hdrs, kind) {
     const result = await requestJson(url, hdrs);
     if (!result.ok) return result;
@@ -136,6 +185,8 @@ export default async function () {
     return [header, sep].concat(body).join("\n");
   }
 
+  // Helios is a separate administrative scope. Fetch once and display in
+  // its own report section; inaccessible or malformed results are flagged.
   // Query Helios-level principals once, with no accessClusterId header.
   async function getHeliosPrincipalsReport() {
     const heading = "### Helios Principals\n\n";
@@ -170,6 +221,7 @@ export default async function () {
     }
   }
 
+  // Group records by the supplied principal attributes for consolidation.
   function groupBy(arr, keys) {
     const map = {};
     for (const o of arr) {
@@ -183,11 +235,14 @@ export default async function () {
   // ------------------------------
   // DATE
   // ------------------------------
+  // Report date is UTC (ISO format) and does not alter cluster time settings.
   const today = new Date().toISOString().split("T")[0];
 
   // ------------------------------
   // GET CLUSTERS
   // ------------------------------
+  // Discover clusters using the Helios management endpoint, not direct cluster IPs.
+  // A discovery failure is reported explicitly rather than returning a false success.
   const discovery = await requestJson(`${baseUrl}/v2/mcm/cluster-mgmt/info`, headers);
   const cluData = discovery.data;
   const clusters = Array.isArray(cluData) ? cluData :
@@ -208,6 +263,8 @@ export default async function () {
 
   let all = [];
   let failed = [];
+  // Count coverage by distinct cluster ID, including fully reviewed empty inventories.
+  // Ignore repeated cluster IDs to avoid repeated API calls and duplicate results.
   const reviewedClusterIds = new Set();
   const seenClusterIds = new Set();
 
@@ -229,6 +286,7 @@ export default async function () {
     const clusterKey = String(clusterId);
     if (seenClusterIds.has(clusterKey)) continue;
     seenClusterIds.add(clusterKey);
+    // Scope the GET requests to the selected cluster using the Helios access header.
     const h = {
       ...headers,
       accessClusterId: clusterKey
@@ -238,6 +296,9 @@ export default async function () {
     const groups = await getInventory(`${baseUrl}/irisservices/api/v1/public/groups`, h, "groups");
 
     // Both endpoints must return recognized, valid inventories, including empty arrays.
+    // Status definitions: Failed = neither inventory is valid;
+    // Incomplete = one inventory is valid; Skipped = no usable cluster ID.
+    // Only both successful inventories qualify for the reviewed count.
     if (!users.ok || !groups.ok) {
       const status = !users.ok && !groups.ok ? "Failed" : "Incomplete";
       const reasons = [];
@@ -252,6 +313,7 @@ export default async function () {
     }
     reviewedClusterIds.add(clusterKey);
 
+    // Collect returned user identities, domains and assigned role labels.
     for (const u of users.items) {
       const name = principalName(u, "users");
       if (!name) continue;
@@ -265,6 +327,7 @@ export default async function () {
       });
     }
 
+    // Collect group assignments only; do not enumerate individual group members.
     for (const g of groups.items) {
       const name = principalName(g, "groups");
       if (!name) continue;
@@ -282,6 +345,8 @@ export default async function () {
   // ------------------------------
   // CONSOLIDATION
   // ------------------------------
+  // Consolidate matching Name + Domain + Roles across clusters.
+  // The same name/domain with different role assignments has separate rows.
   const usersCon = groupBy(
     all.filter(x => x.type === "User"),
     ["name", "domain", "roles"]
@@ -321,6 +386,8 @@ export default async function () {
   // ------------------------------
   // SUMMARY
   // ------------------------------
+  // Summary scope is fully reviewed clusters only; Helios principals are separate.
+  // "Unique" user/group counts reflect the consolidated name/domain/roles tuples.
   const successfulClusters = reviewedClusterIds.size;
   const failedClusterCount = failed.length;
 
@@ -345,6 +412,8 @@ export default async function () {
   // ------------------------------
   // MARKDOWN BUILD
   // ------------------------------
+  // Preserve the horizontal summary and list exceptions immediately beneath it.
+  // Consolidated and cluster-wise tables follow, then the separate Helios section.
   let md = `## Cohesity Access Review (${today})\n\n`;
 
   md += `---\n\n`;
@@ -403,6 +472,8 @@ export default async function () {
 
 
 
+  // Return identical Markdown outputs for existing downstream report/email steps.
+  // Authentication mode is descriptive only; the secret itself is never returned.
   return {
     authMode,
     markdownTable: md,
